@@ -163,7 +163,7 @@ extern bool gbCheckNotMultithreaded;
 #if defined( _X360 ) || defined( _PS3 )
 #define MAX_THREADS_SUPPORTED 16
 #else
-#define MAX_THREADS_SUPPORTED 32
+#define MAX_THREADS_SUPPORTED 128
 #endif
 
 

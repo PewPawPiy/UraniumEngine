@@ -8,6 +8,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#if defined( __linux__ )
+#include <sched.h>
+#endif
 #include "tier0/dbg.h"
 #include "tier0/tslist.h"
 #include "tier0/icommandline.h"
@@ -306,6 +309,11 @@ class CGlobalThreadPool : public CThreadPool
 public:
 	virtual bool Start( const ThreadPoolStartParams_t &startParamsIn )
 	{
+		return Start( startParamsIn, "Glob" );
+	}
+
+	virtual bool Start( const ThreadPoolStartParams_t &startParamsIn, const char *pszNameOverride )
+	{
 		int nThreads = ( CommandLine()->ParmValue( "-threads", -1 ) - 1 );
 		ThreadPoolStartParams_t startParams = startParamsIn;
 
@@ -313,12 +321,12 @@ public:
 		{
 			startParams.nThreads = nThreads;
 		}
-		else
+		else if ( !IsPC() )
 		{
 			// Cap the GlobPool threads at 4.
 			startParams.nThreadsMax = 4;
 		}
-		return CThreadPool::Start( startParams, "Glob" );
+		return CThreadPool::Start( startParams, pszNameOverride );
 	}
 
 	virtual bool OnFinalRelease()
@@ -909,7 +917,36 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 	if ( nThreads < 0 )
 	{
 		const CPUInformation &ci = *GetCPUInformation();
-		if ( startParams.bIOThreads )
+		if ( IsPC() )
+		{
+			int nProcessors = MAX( 1, (int)ci.m_nLogicalProcessors );
+#if defined( __linux__ )
+			cpu_set_t affinity;
+			if ( sched_getaffinity( 0, sizeof( affinity ), &affinity ) == 0 )
+			{
+				int nAvailable = 0;
+				for ( int i = 0; i < CPU_SETSIZE; ++i )
+				{
+					if ( CPU_ISSET( i, &affinity ) )
+						++nAvailable;
+				}
+				if ( nAvailable > 0 )
+					nProcessors = nAvailable;
+			}
+#elif defined( IS_WINDOWS_PC )
+			DWORD_PTR processAffinity, systemAffinity;
+			if ( GetProcessAffinityMask( GetCurrentProcess(), &processAffinity, &systemAffinity ) )
+			{
+				int nAvailable = 0;
+				for ( DWORD_PTR mask = processAffinity; mask; mask >>= 1 )
+					nAvailable += (int)( mask & 1 );
+				if ( nAvailable > 0 )
+					nProcessors = nAvailable;
+			}
+#endif
+			nThreads = nProcessors - ( startParams.bIOThreads ? 0 : 1 );
+		}
+		else if ( startParams.bIOThreads )
 		{
 			nThreads = ci.m_nLogicalProcessors;
 		}
@@ -930,6 +967,12 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 		{
 			nThreads = startParams.nThreadsMax;
 		}
+	}
+
+	if ( IsPC() && nThreads > TP_MAX_POOL_THREADS - 2 )
+	{
+		Warning( "Thread pool limited to %d worker threads\n", TP_MAX_POOL_THREADS - 2 );
+		nThreads = TP_MAX_POOL_THREADS - 2;
 	}
 
 	if ( nThreads <= 0 )
@@ -972,7 +1015,7 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 	}
 	else
 	{
-		bDistribute = !startParams.bIOThreads;
+		bDistribute = !IsPC() && !startParams.bIOThreads;
 	}
 
 	//--------------------------------------------------------
@@ -991,7 +1034,15 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 		m_Threads[iThread] = new CJobThread( this, iThread );
 		m_IdleEvents[iThread] = &m_Threads[iThread]->GetIdleEvent();
 		m_Threads[iThread]->SetName( CFmtStr( "%s%d", pszName, iThread ) );
-		m_Threads[iThread]->Start( nStackSize );
+		if ( !m_Threads[iThread]->Start( nStackSize ) )
+		{
+			delete m_Threads[iThread];
+			m_Threads.Remove( iThread );
+			m_IdleEvents.Remove( iThread );
+			Warning( "Failed to start thread pool worker %d\n", iThread );
+			Stop();
+			return false;
+		}
 		m_Threads[iThread]->GetIdleEvent().Wait();
 #ifdef WIN32
 		ThreadSetPriority( (ThreadHandle_t)m_Threads[iThread]->GetThreadHandle(), priority );
